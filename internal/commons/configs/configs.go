@@ -261,57 +261,6 @@ func getEnvInt(key string, defaultValue int) int {
 	return value
 }
 
-// parseFallbackCookies parses GEMINI_FALLBACK_COOKIES from either a JSON array
-// (of objects {"label","cookies","auth_user"} or plain Cookie header strings)
-// or a "||"-delimited list of Cookie headers.
-func parseFallbackCookies(raw string) ([]FallbackCookieAccount, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, nil
-	}
-
-	if strings.HasPrefix(trimmed, "[") {
-		var objects []FallbackCookieAccount
-		if err := json.Unmarshal([]byte(trimmed), &objects); err == nil {
-			out := make([]FallbackCookieAccount, 0, len(objects))
-			for _, item := range objects {
-				item.Label = strings.TrimSpace(item.Label)
-				item.Cookies = strings.TrimSpace(item.Cookies)
-				item.AuthUser = strings.TrimSpace(item.AuthUser)
-				if item.Cookies == "" && item.Label == "" && item.AuthUser == "" {
-					continue
-				}
-				out = append(out, item)
-			}
-			return out, nil
-		}
-
-		var headers []string
-		if err := json.Unmarshal([]byte(trimmed), &headers); err == nil {
-			out := make([]FallbackCookieAccount, 0, len(headers))
-			for _, h := range headers {
-				h = strings.TrimSpace(h)
-				if h != "" {
-					out = append(out, FallbackCookieAccount{Cookies: h})
-				}
-			}
-			return out, nil
-		}
-
-		return nil, fmt.Errorf("invalid GEMINI_FALLBACK_COOKIES JSON: expected an array of cookie strings or {\"label\",\"cookies\",\"auth_user\"} objects")
-	}
-
-	parts := strings.Split(trimmed, "||")
-	out := make([]FallbackCookieAccount, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, FallbackCookieAccount{Cookies: part})
-		}
-	}
-	return out, nil
-}
-
 func getEnvBool(key string, defaultValue bool) bool {
 	valueStr := os.Getenv(key)
 	if valueStr == "" {
