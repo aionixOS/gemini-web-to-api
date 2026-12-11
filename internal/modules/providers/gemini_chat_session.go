@@ -15,7 +15,7 @@ func (s *GeminiChatSession) SendMessage(ctx context.Context, message string, opt
 	// Apply the session model before per-message options so an explicit override
 	// still works, and share the same model selection and upload path as the APIs.
 	opts := append([]GenerateOption{WithModel(s.model)}, options...)
-	response, err := s.client.generateContent(ctx, message, s.buildMetadata(), opts...)
+	response, err := s.client.generateContentWithFallback(ctx, message, s.buildMetadata(), opts...)
 	if err != nil {
 		return nil, err
 	}

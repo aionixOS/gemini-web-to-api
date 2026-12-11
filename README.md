@@ -223,6 +223,8 @@ Image, video and music generation report no token counts.
 | ------------------------- | -------- | ------- | ---------------------------------------------------------------- |
 | `GEMINI_COOKIES`          | ✅ Yes   | —       | Complete Cookie request header copied from the Gemini Web tab    |
 | `GEMINI_AUTH_USER`        | ❌ No    | —       | Google account slot from the Gemini URL, e.g. `2` for `/u/2/app` |
+| `GEMINI_FALLBACK_COOKIES` | ❌ No    | —       | Backup Cookie headers (JSON array of `{"label","cookies","auth_user"}` or `\|\|`-separated) |
+| `GEMINI_FALLBACK_COOLDOWN_SECONDS` | ❌ No | `300` | Seconds before a failed account is retried during automatic failover (`0` disables) |
 | `GEMINI_REFRESH_INTERVAL` | ❌ No    | `1440`  | Cookie rotation interval in minutes (minimum `10`), see below    |
 | `GEMINI_MAX_RETRIES`      | ❌ No    | `3`     | Max retry attempts when an API call fails                        |
 | `GEMINI_TEMPORARY`        | ❌ No    | `false` | Use temporary chats so API requests do not appear in Gemini Web history. When disabled, each API request is saved as a conversation. |
@@ -308,6 +310,55 @@ curl -X POST http://localhost:4981/admin/cookies \
 - `GET /admin/cookies` (same bearer token) reports a short SHA-256 fingerprint
   of `__Secure-1PSID`, the cache age, the last update time and the update
   source. It never returns cookie values.
+
+### Multi-account fallback cookies (`GEMINI_FALLBACK_COOKIES` & `/admin/cookies/accounts`)
+
+You can store multiple Gemini Web cookie sets so the server automatically fails
+over to a healthy backup account if the active account hits an auth failure,
+rate limit (`429`), `BardErrorInfo`, or session expiration (at startup, during
+background refresh, or mid-request). Saved accounts are persisted to
+`.cookies/accounts.json`, so they survive restarts.
+
+**Option 1 — Configure backup cookies in `.env`:**
+
+```env
+GEMINI_FALLBACK_COOKIES=[{"label":"backup-1","cookies":"SID=...; __Secure-1PSID=...; __Secure-1PSIDTS=...","auth_user":"1"}]
+GEMINI_FALLBACK_COOLDOWN_SECONDS=300
+```
+
+**Option 2 — Manage multiple cookies via the Admin API** (requires `GEMINI_COOKIE_API_KEY`):
+
+```bash
+# Save a backup account without interrupting the currently active session
+curl -X POST http://localhost:4981/admin/cookies/accounts \
+  -H "Authorization: Bearer $GEMINI_COOKIE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"label": "backup-1", "auth_user": "1", "cookies": "SID=...; __Secure-1PSID=...; __Secure-1PSIDTS=...", "activate": false}'
+
+# List all saved accounts (redacted — never returns raw cookies)
+curl http://localhost:4981/admin/cookies/accounts \
+  -H "Authorization: Bearer $GEMINI_COOKIE_API_KEY"
+
+# Switch to a specific saved account (by id or label)
+curl -X POST http://localhost:4981/admin/cookies/accounts/backup-1/activate \
+  -H "Authorization: Bearer $GEMINI_COOKIE_API_KEY"
+
+# Test a saved backup account (optional prompt) without switching the active session
+curl -X POST http://localhost:4981/admin/cookies/accounts/backup-1/test \
+  -H "Authorization: Bearer $GEMINI_COOKIE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Reply with OK"}'
+
+# Manually trigger failover to the next eligible backup account
+curl -X POST http://localhost:4981/admin/cookies/fallback \
+  -H "Authorization: Bearer $GEMINI_COOKIE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"reason": "manual switch"}'
+
+# Delete a saved backup account (append ?force=true to delete the active one)
+curl -X DELETE http://localhost:4981/admin/cookies/accounts/backup-1 \
+  -H "Authorization: Bearer $GEMINI_COOKIE_API_KEY"
+```
 
 ### Configuration Priority
 

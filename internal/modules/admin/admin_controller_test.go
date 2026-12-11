@@ -362,3 +362,89 @@ func fingerprintOf(body []byte) string {
 	_ = json.Unmarshal(body, &out)
 	return out.Fingerprint
 }
+
+func TestAdminAccountPoolLifecycleAndManualFallback(t *testing.T) {
+	h := newHarness(t, testAPIKey, func(_ context.Context, header string) error {
+		if strings.Contains(header, "bad-psid") {
+			return errRejected
+		}
+		return nil
+	})
+
+	// 1. Save a backup account without interrupting the active env account.
+	savePayload := `{"cookies":"__Secure-1PSID=backup-psid; __Secure-1PSIDTS=backup-ts","auth_user":"2","label":"backup-1","activate":false}`
+	status, body := h.do(t, http.MethodPost, adminPath+"/accounts", savePayload, true)
+	if status != http.StatusCreated {
+		t.Fatalf("POST /accounts = %d, want 201 (body %s)", status, body)
+	}
+	if strings.Contains(string(body), "backup-psid") || strings.Contains(string(body), "backup-ts") {
+		t.Fatalf("POST /accounts response leaked cookie values: %s", body)
+	}
+	if got := decodeMap(t, body)["status"]; got != "created" {
+		t.Fatalf("status = %v, want created", got)
+	}
+	// Active session is still the original primary PSID.
+	if got := h.client.GetCookies().Secure1PSID; got != testPSID {
+		t.Fatalf("active PSID = %q, want unchanged %q", got, testPSID)
+	}
+
+	// 2. List accounts returns 2 redacted accounts.
+	status, body = h.do(t, http.MethodGet, adminPath+"/accounts", "", true)
+	if status != http.StatusOK {
+		t.Fatalf("GET /accounts = %d, want 200 (body %s)", status, body)
+	}
+	listMap := decodeMap(t, body)
+	if listMap["total"] != float64(2) {
+		t.Fatalf("total = %v, want 2", listMap["total"])
+	}
+	if strings.Contains(string(body), testPSID) || strings.Contains(string(body), "backup-psid") {
+		t.Fatalf("GET /accounts leaked cookie values: %s", body)
+	}
+
+	// 2b. Test the saved backup account without changing the active session.
+	status, body = h.do(t, http.MethodPost, adminPath+"/accounts/backup-1/test", "", true)
+	if status != http.StatusOK {
+		t.Fatalf("POST /accounts/backup-1/test = %d, want 200 (body %s)", status, body)
+	}
+	if okVal, _ := decodeMap(t, body)["ok"].(bool); !okVal {
+		t.Fatalf("expected ok=true, got %s", body)
+	}
+	if got := h.client.GetCookies().Secure1PSID; got != testPSID {
+		t.Fatalf("active PSID after test = %q, want unchanged %q", got, testPSID)
+	}
+
+	// 3. Manual fallback switches to backup-1.
+	status, body = h.do(t, http.MethodPost, adminPath+"/fallback", `{"reason":"testing failover"}`, true)
+	if status != http.StatusOK {
+		t.Fatalf("POST /fallback = %d, want 200 (body %s)", status, body)
+	}
+	if got := h.client.GetCookies().Secure1PSID; got != "backup-psid" {
+		t.Fatalf("active PSID after fallback = %q, want backup-psid", got)
+	}
+
+	// 4. Deleting the currently active account without force=true is rejected with 409.
+	status, _ = h.do(t, http.MethodDelete, adminPath+"/accounts/backup-1", "", true)
+	if status != http.StatusConflict {
+		t.Fatalf("DELETE active without force = %d, want 409", status)
+	}
+
+	// 5. Manually activate primary by label, then delete backup-1.
+	status, _ = h.do(t, http.MethodPost, adminPath+"/accounts/primary/activate", "", true)
+	if status != http.StatusOK {
+		t.Fatalf("POST /accounts/primary/activate = %d, want 200", status)
+	}
+	if got := h.client.GetCookies().Secure1PSID; got != testPSID {
+		t.Fatalf("active PSID = %q, want %q", got, testPSID)
+	}
+
+	status, _ = h.do(t, http.MethodDelete, adminPath+"/accounts/backup-1", "", true)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE inactive backup = %d, want 200", status)
+	}
+
+	// 6. Triggering fallback with no remaining backup returns 503.
+	status, _ = h.do(t, http.MethodPost, adminPath+"/fallback", "", true)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("POST /fallback with 1 account = %d, want 503", status)
+	}
+}

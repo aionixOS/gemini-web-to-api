@@ -1,6 +1,7 @@
 package configs
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -24,10 +25,20 @@ type RateLimitConfig struct {
 	MaxRequests int
 }
 
+// FallbackCookieAccount holds one backup Gemini Web account configured via
+// GEMINI_FALLBACK_COOKIES.
+type FallbackCookieAccount struct {
+	Label    string `json:"label"`
+	Cookies  string `json:"cookies"`
+	AuthUser string `json:"auth_user"`
+}
+
 type GeminiConfig struct {
 	Secure1PSID         string
 	Secure1PSIDTS       string
 	AuthUser            string
+	FallbackCookies     []FallbackCookieAccount
+	FallbackCooldownSec int
 	RefreshInterval     int
 	VideoTimeoutMinutes int
 	MaxRetries          int
@@ -100,6 +111,7 @@ const (
 	defaultGeminiMaxGapMs               = 0
 	defaultGeminiMaxConcurrent          = 0
 	defaultGeminiConcurrencyWaitSeconds = 120
+	defaultGeminiFallbackCooldownSec    = 300
 )
 
 func New() (*Config, error) {
@@ -122,6 +134,12 @@ func New() (*Config, error) {
 	// Gemini
 	cfg.Gemini.Cookies = os.Getenv("GEMINI_COOKIES")
 	cfg.Gemini.AuthUser = strings.TrimSpace(os.Getenv("GEMINI_AUTH_USER"))
+	fallbackCookies, err := parseFallbackCookies(os.Getenv("GEMINI_FALLBACK_COOKIES"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.Gemini.FallbackCookies = fallbackCookies
+	cfg.Gemini.FallbackCooldownSec = max(getEnvInt("GEMINI_FALLBACK_COOLDOWN_SECONDS", defaultGeminiFallbackCooldownSec), 0)
 	cfg.Gemini.CookieAPIKey = strings.TrimSpace(os.Getenv("GEMINI_COOKIE_API_KEY"))
 	cfg.Gemini.Secure1PSID = cookieValue(cfg.Gemini.Cookies, "__Secure-1PSID")
 	cfg.Gemini.Secure1PSIDTS = cookieValue(cfg.Gemini.Cookies, "__Secure-1PSIDTS")
@@ -194,6 +212,20 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("GEMINI_COOKIES must contain __Secure-1PSID and __Secure-1PSIDTS")
 	}
 
+	for i, fb := range c.Gemini.FallbackCookies {
+		if strings.TrimSpace(fb.Cookies) == "" {
+			return fmt.Errorf("GEMINI_FALLBACK_COOKIES[%d] must not have empty cookies", i)
+		}
+		if cookieValue(fb.Cookies, "__Secure-1PSID") == "" || cookieValue(fb.Cookies, "__Secure-1PSIDTS") == "" {
+			return fmt.Errorf("GEMINI_FALLBACK_COOKIES[%d] must contain __Secure-1PSID and __Secure-1PSIDTS", i)
+		}
+		if fb.AuthUser != "" {
+			if n, err := strconv.Atoi(fb.AuthUser); err != nil || n < 0 {
+				return fmt.Errorf("invalid GEMINI_FALLBACK_COOKIES[%d] auth_user %q (must be a non-negative account slot)", i, fb.AuthUser)
+			}
+		}
+	}
+
 	// Check Server port is valid
 	if c.Server.Port == "" {
 		c.Server.Port = defaultServerPort
@@ -229,6 +261,57 @@ func getEnvInt(key string, defaultValue int) int {
 	return value
 }
 
+// parseFallbackCookies parses GEMINI_FALLBACK_COOKIES from either a JSON array
+// (of objects {"label","cookies","auth_user"} or plain Cookie header strings)
+// or a "||"-delimited list of Cookie headers.
+func parseFallbackCookies(raw string) ([]FallbackCookieAccount, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	if strings.HasPrefix(trimmed, "[") {
+		var objects []FallbackCookieAccount
+		if err := json.Unmarshal([]byte(trimmed), &objects); err == nil {
+			out := make([]FallbackCookieAccount, 0, len(objects))
+			for _, item := range objects {
+				item.Label = strings.TrimSpace(item.Label)
+				item.Cookies = strings.TrimSpace(item.Cookies)
+				item.AuthUser = strings.TrimSpace(item.AuthUser)
+				if item.Cookies == "" && item.Label == "" && item.AuthUser == "" {
+					continue
+				}
+				out = append(out, item)
+			}
+			return out, nil
+		}
+
+		var headers []string
+		if err := json.Unmarshal([]byte(trimmed), &headers); err == nil {
+			out := make([]FallbackCookieAccount, 0, len(headers))
+			for _, h := range headers {
+				h = strings.TrimSpace(h)
+				if h != "" {
+					out = append(out, FallbackCookieAccount{Cookies: h})
+				}
+			}
+			return out, nil
+		}
+
+		return nil, fmt.Errorf("invalid GEMINI_FALLBACK_COOKIES JSON: expected an array of cookie strings or {\"label\",\"cookies\",\"auth_user\"} objects")
+	}
+
+	parts := strings.Split(trimmed, "||")
+	out := make([]FallbackCookieAccount, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, FallbackCookieAccount{Cookies: part})
+		}
+	}
+	return out, nil
+}
+
 func getEnvBool(key string, defaultValue bool) bool {
 	valueStr := os.Getenv(key)
 	if valueStr == "" {
@@ -239,4 +322,55 @@ func getEnvBool(key string, defaultValue bool) bool {
 		return defaultValue
 	}
 	return value
+}
+
+// parseFallbackCookies parses GEMINI_FALLBACK_COOKIES from either a JSON array
+// (of objects {"label","cookies","auth_user"} or plain Cookie header strings)
+// or a "||"-delimited list of Cookie headers.
+func parseFallbackCookies(raw string) ([]FallbackCookieAccount, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	if strings.HasPrefix(trimmed, "[") {
+		var objects []FallbackCookieAccount
+		if err := json.Unmarshal([]byte(trimmed), &objects); err == nil {
+			out := make([]FallbackCookieAccount, 0, len(objects))
+			for _, item := range objects {
+				item.Label = strings.TrimSpace(item.Label)
+				item.Cookies = strings.TrimSpace(item.Cookies)
+				item.AuthUser = strings.TrimSpace(item.AuthUser)
+				if item.Cookies == "" && item.Label == "" && item.AuthUser == "" {
+					continue
+				}
+				out = append(out, item)
+			}
+			return out, nil
+		}
+
+		var headers []string
+		if err := json.Unmarshal([]byte(trimmed), &headers); err == nil {
+			out := make([]FallbackCookieAccount, 0, len(headers))
+			for _, h := range headers {
+				h = strings.TrimSpace(h)
+				if h != "" {
+					out = append(out, FallbackCookieAccount{Cookies: h})
+				}
+			}
+			return out, nil
+		}
+
+		return nil, fmt.Errorf("invalid GEMINI_FALLBACK_COOKIES JSON: expected an array of cookie strings or {\"label\",\"cookies\",\"auth_user\"} objects")
+	}
+
+	parts := strings.Split(trimmed, "||")
+	out := make([]FallbackCookieAccount, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, FallbackCookieAccount{Cookies: part})
+		}
+	}
+	return out, nil
 }

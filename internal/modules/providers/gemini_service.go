@@ -83,6 +83,9 @@ type Client struct {
 	sessionFileMu    sync.Mutex
 	lastSavedSession string
 
+	// accountPool stores primary + fallback cookie accounts and handles failover.
+	accountPool *cookieAccountPool
+
 	videoJobsOnce sync.Once
 	videoJobs     *videoJobStore
 	// videoJobTimeout bounds one video job (GEMINI_VIDEO_TIMEOUT_MINUTES);
@@ -127,11 +130,35 @@ func NewClientWithSessionValidator(cfg *configs.Config, log *zap.Logger, validat
 }
 
 func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.Context, cookieHeader string) error) *Client {
+	accountPool := newCookieAccountPool(cfg, log)
+	initialCookiesHeader := strings.TrimSpace(cfg.Gemini.Cookies)
+	initialAuthUser := strings.TrimSpace(cfg.Gemini.AuthUser)
+	initialPSID := cfg.Gemini.Secure1PSID
+	initialPSIDTS := cfg.Gemini.Secure1PSIDTS
+	initialSource := CookieSourceEnv
+	initialUpdatedAt := time.Now()
+	if active, ok := accountPool.activeAccountCopy(); ok {
+		initialCookiesHeader = active.CookieHeader
+		initialAuthUser = active.AuthUser
+		if psid := cleanCookie(cookieHeaderValue(active.CookieHeader, "__Secure-1PSID")); psid != "" {
+			initialPSID = psid
+		}
+		if psidts := cleanCookie(cookieHeaderValue(active.CookieHeader, "__Secure-1PSIDTS")); psidts != "" {
+			initialPSIDTS = psidts
+		}
+		if active.Source != "" {
+			initialSource = active.Source
+		}
+		if !active.UpdatedAt.IsZero() {
+			initialUpdatedAt = active.UpdatedAt
+		}
+	}
+
 	cookies := &CookieStore{
-		Secure1PSID:   cfg.Gemini.Secure1PSID,
-		Secure1PSIDTS: cfg.Gemini.Secure1PSIDTS,
-		UpdatedAt:     time.Now(),
-		Source:        CookieSourceEnv,
+		Secure1PSID:   initialPSID,
+		Secure1PSIDTS: initialPSIDTS,
+		UpdatedAt:     initialUpdatedAt,
+		Source:        initialSource,
 	}
 
 	client := req.NewClient().
@@ -147,8 +174,8 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 		httpClient:             client,
 		cookies:                cookies,
 		videoJobTimeout:        time.Duration(cfg.Gemini.VideoTimeoutMinutes) * time.Minute,
-		configuredCookieHeader: strings.TrimSpace(cfg.Gemini.Cookies),
-		authUser:               strings.TrimSpace(cfg.Gemini.AuthUser),
+		configuredCookieHeader: initialCookiesHeader,
+		authUser:               initialAuthUser,
 		autoRefresh:            true,
 		refreshInterval:        time.Duration(refreshIntervalMinutes) * time.Minute,
 		stopRefresh:            make(chan struct{}),
@@ -160,6 +187,7 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 		errorReplies:           append(append([]string(nil), defaultErrorReplies...), cfg.Gemini.ErrorReplies...),
 		sessionValidator:       validate,
 		envCookieHash:          cookieHeaderHash(cfg.Gemini.Cookies),
+		accountPool:            accountPool,
 	}
 }
 
@@ -234,7 +262,8 @@ func (c *Client) Init(ctx context.Context) error {
 	}
 
 	if err != nil {
-		return configErr
+		failedID := c.activeAccountID()
+		return c.initFromFallbackAccounts(ctx, failedID, configErr)
 	}
 
 	// Save the valid cookies to cache immediately after successful init
@@ -244,6 +273,15 @@ func (c *Client) Init(ctx context.Context) error {
 	c.syncCookiePair(liveHeader)
 	_ = c.SaveCachedCookies()
 	c.saveLiveSession()
+	if c.accountPool != nil {
+		c.cookies.mu.RLock()
+		src := c.cookies.Source
+		updatedAt := c.cookies.UpdatedAt
+		c.cookies.mu.RUnlock()
+		c.accountPool.syncActiveCookies(liveHeader, src, updatedAt)
+		c.accountPool.markSuccess(c.activeAccountID())
+		c.accountPool.saveToDisk(c.log)
+	}
 
 	c.log.Info("✅ Gemini client initialized successfully")
 
@@ -300,6 +338,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	c.mu.RLock()
 	configuredCookieHeader := c.configuredCookieHeader // replaced by UpdateCookies
 	liveAtStart := c.cookieHeader
+	authUser := c.authUser
 	c.mu.RUnlock()
 	cookieStr := mergeCookieHeaders(extraCookies, configuredCookieHeader,
 		fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
@@ -343,7 +382,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	}
 
 	// 2. The main INIT hit
-	req2, _ := http.NewRequestWithContext(ctx, "GET", geminiAccountURL(EndpointInit, c.authUser)+"?hl=en", nil)
+	req2, _ := http.NewRequestWithContext(ctx, "GET", geminiAccountURL(EndpointInit, authUser)+"?hl=en", nil)
 	for k, v := range commonHeaders {
 		req2.Header.Set(k, v)
 	}
@@ -412,7 +451,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	}
 	generationID := c.generationID
 	c.mu.Unlock()
-	models, skipped, err := fetchGeminiModels(ctx, hClient, matches[1], cookieStr, buildLabel, sessionID, language, generationID, c.authUser)
+	models, skipped, err := fetchGeminiModels(ctx, hClient, matches[1], cookieStr, buildLabel, sessionID, language, generationID, authUser)
 	if err != nil {
 		return fmt.Errorf("failed to discover Gemini models: %w", err)
 	}
@@ -479,18 +518,40 @@ func (c *Client) startAutoRefresh() {
 				c.mu.RUnlock()
 				c.syncCookiePair(liveHeader)
 				c.saveLiveSession()
+				if c.accountPool != nil {
+					c.cookies.mu.RLock()
+					src := c.cookies.Source
+					updatedAt := c.cookies.UpdatedAt
+					c.cookies.mu.RUnlock()
+					c.accountPool.syncActiveCookies(liveHeader, src, updatedAt)
+					c.accountPool.saveToDisk(c.log)
+				}
 			}
 			if healthy {
+				if c.accountPool != nil {
+					c.accountPool.markSuccess(c.activeAccountID())
+					c.accountPool.saveToDisk(c.log)
+				}
 				c.log.Info("Gemini session refresh completed",
 					zap.Bool("cookie_rotated", rotateErr == nil),
 					zap.Bool("session_token_refreshed", sessionErr == nil),
 				)
 			} else {
-				c.log.Error("Cookie rotation and session verification both failed; marking client unhealthy",
-					zap.NamedError("rotation_error", rotateErr),
-					zap.NamedError("session_error", sessionErr),
-					zap.String("action", "Visit https://gemini.google.com -> F12 -> Network and copy the complete Cookie request header"),
-				)
+				failErr := sessionErr
+				if failErr == nil {
+					failErr = rotateErr
+				}
+				switched := false
+				if c.hasFallbackAccounts() {
+					switched, _, _ = c.failoverFromAccount(context.Background(), c.activeAccountID(), failErr, nil)
+				}
+				if !switched {
+					c.log.Error("Cookie rotation and session verification both failed; marking client unhealthy",
+						zap.NamedError("rotation_error", rotateErr),
+						zap.NamedError("session_error", sessionErr),
+						zap.String("action", "Visit https://gemini.google.com -> F12 -> Network and copy the complete Cookie request header"),
+					)
+				}
 			}
 		case <-c.stopRefresh:
 			return
@@ -590,7 +651,47 @@ func (c *Client) GetCookies() *CookieStore {
 }
 
 func (c *Client) GenerateContent(ctx context.Context, prompt string, options ...GenerateOption) (*Response, error) {
-	return c.generateContent(ctx, prompt, nil, options...)
+	return c.generateContentWithFallback(ctx, prompt, nil, options...)
+}
+
+func (c *Client) generateContentWithFallback(ctx context.Context, prompt string, metadata []interface{}, options ...GenerateOption) (*Response, error) {
+	if !c.hasFallbackAccounts() {
+		return c.generateContent(ctx, prompt, metadata, options...)
+	}
+
+	cfg := &GenerateConfig{}
+	for _, opt := range options {
+		opt(cfg)
+	}
+	isMediaTool := cfg.Video != nil || cfg.Music != nil
+
+	tried := make(map[string]bool)
+	c.ensureHealthyOrFailover(ctx, tried)
+
+	usedMetadata := metadata
+	for {
+		activeID := c.activeAccountID()
+		if activeID != "" {
+			tried[activeID] = true
+		}
+
+		resp, err := c.generateContent(ctx, prompt, usedMetadata, options...)
+		if err == nil {
+			c.markActiveAccountSucceeded()
+			return resp, nil
+		}
+
+		if !isFallbackEligibleError(err, ctx, isMediaTool) {
+			return nil, err
+		}
+
+		switched, _, _ := c.failoverFromAccount(ctx, activeID, err, tried)
+		if !switched {
+			return nil, err
+		}
+		// Never replay conversation metadata from another account after failover.
+		usedMetadata = nil
+	}
 }
 
 // ResolveModel validates a requested public model name and returns the
@@ -600,7 +701,18 @@ func (c *Client) ResolveModel(requested string) (ModelInfo, error) {
 	base, music := splitMusicModel(base)
 	c.mu.RLock()
 	model, err := resolveGeminiModel(base, c.cachedModels)
+	needsRecovery := len(c.cachedModels) == 0 && !c.healthy
 	c.mu.RUnlock()
+	if err != nil && needsRecovery && c.hasFallbackAccounts() {
+		recoverCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		recovered := c.ensureHealthyOrFailover(recoverCtx, nil)
+		cancel()
+		if recovered {
+			c.mu.RLock()
+			model, err = resolveGeminiModel(base, c.cachedModels)
+			c.mu.RUnlock()
+		}
+	}
 	if err != nil {
 		return ModelInfo{}, err
 	}
@@ -651,6 +763,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	sessionID := c.sessionID
 	language := c.language
 	generationID := c.generationID
+	authUser := c.authUser
 	c.mu.Unlock()
 	if language == "" {
 		language = "en"
@@ -721,7 +834,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		if sessionID != "" {
 			queryValues.Set("f.sid", sessionID)
 		}
-		generateURL = geminiAccountURL(EndpointGenerate, c.authUser) + "?" + queryValues.Encode()
+		generateURL = geminiAccountURL(EndpointGenerate, authUser) + "?" + queryValues.Encode()
 		return formBody, generateURL, modelHeaders, nil
 	}
 
@@ -1092,7 +1205,10 @@ func (c *Client) downloadGeneratedImageChain(ctx context.Context, entryURL, cook
 // The URL from the generation response is a preview; appending "=d-I" (plus
 // authuser/alr) starts the same redirect chain the web UI uses for downloads.
 func (c *Client) downloadGeneratedImageFullSize(ctx context.Context, image Image, cookieHeader string) (string, error) {
-	entry, err := buildDownloadEntryURL(image.URL, c.authUser)
+	c.mu.RLock()
+	authUser := c.authUser
+	c.mu.RUnlock()
+	entry, err := buildDownloadEntryURL(image.URL, authUser)
 	if err != nil {
 		return "", err
 	}

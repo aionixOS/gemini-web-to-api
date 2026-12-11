@@ -129,6 +129,14 @@ func (c *Client) adoptResponseCookies(sentHeader string, cookies []*http.Cookie)
 
 	c.syncCookiePair(header)
 	c.saveLiveSession()
+	if c.accountPool != nil {
+		c.cookies.mu.RLock()
+		src := c.cookies.Source
+		updatedAt := c.cookies.UpdatedAt
+		c.cookies.mu.RUnlock()
+		c.accountPool.syncActiveCookies(header, src, updatedAt)
+		c.accountPool.saveToDisk(c.log)
+	}
 }
 
 // syncCookiePair moves a __Secure-1PSIDTS that Google issued through
@@ -156,6 +164,7 @@ func (c *Client) syncCookiePair(header string) {
 func (c *Client) saveLiveSession() {
 	c.mu.RLock()
 	header := c.cookieHeader
+	authUser := c.authUser
 	c.mu.RUnlock()
 	if cookieHeaderValue(header, "__Secure-1PSID") == "" ||
 		cookieHeaderValue(header, "__Secure-1PSIDTS") == "" {
@@ -165,6 +174,7 @@ func (c *Client) saveLiveSession() {
 	c.cookies.mu.RLock()
 	saved := pushedSession{
 		CookieHeader: header,
+		AuthUser:     authUser,
 		EnvHash:      c.envCookieHash,
 		UpdatedAt:    c.cookies.UpdatedAt,
 		Source:       c.cookies.Source,

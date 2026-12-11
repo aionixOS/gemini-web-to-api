@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,6 +102,13 @@ type CookieStatus struct {
 // The pushed header replaces GEMINI_COOKIES as the base of later session
 // refreshes and is saved, so it survives a restart (see loadPushedSession).
 func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (CookieUpdateResult, error) {
+	return c.UpdateCookiesWithOptions(ctx, cookieHeader, nil, "")
+}
+
+// UpdateCookiesWithOptions validates a complete browser Cookie header (and
+// optional auth_user / label), swaps it in as the live session, and records it
+// in the multi-account pool.
+func (c *Client) UpdateCookiesWithOptions(ctx context.Context, cookieHeader string, authUser *string, label string) (CookieUpdateResult, error) {
 	header := strings.TrimSpace(cookieHeader)
 	psid := cleanCookie(cookieHeaderValue(header, "__Secure-1PSID"))
 	psidts := cleanCookie(cookieHeaderValue(header, "__Secure-1PSIDTS"))
@@ -113,18 +121,39 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 		return CookieUpdateResult{}, &CookieValidationError{Reason: "cookies must include __Secure-1PSIDTS"}
 	}
 
+	var resolvedAuthUser string
+	var authUserChanged bool
+	if authUser != nil {
+		resolvedAuthUser = strings.TrimSpace(*authUser)
+		if resolvedAuthUser != "" {
+			if n, err := strconv.Atoi(resolvedAuthUser); err != nil || n < 0 {
+				return CookieUpdateResult{}, &CookieValidationError{Reason: "auth_user must be a non-negative integer"}
+			}
+		}
+	}
+
 	// One session change at a time: Init, the refresh loop and other pushes
 	// wait, so none of them interleaves with this check and swap.
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
 
+	c.mu.RLock()
+	currentAuthUser := c.authUser
+	c.mu.RUnlock()
+	if authUser == nil {
+		resolvedAuthUser = currentAuthUser
+	} else {
+		authUserChanged = resolvedAuthUser != currentAuthUser
+	}
+
 	c.cookies.mu.RLock()
+	currentPSID := c.cookies.Secure1PSID
 	currentPSIDTS := c.cookies.Secure1PSIDTS
 	currentUpdatedAt := c.cookies.UpdatedAt
 	currentSource := c.cookies.Source
 	c.cookies.mu.RUnlock()
 
-	if psidts == currentPSIDTS && c.IsHealthy() {
+	if psid == currentPSID && psidts == currentPSIDTS && !authUserChanged && c.IsHealthy() {
 		c.log.Debug("Cookie update skipped; __Secure-1PSIDTS is already in use",
 			zap.String("source", CookieSourceAdminAPI))
 		return CookieUpdateResult{
@@ -135,7 +164,7 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	}
 
 	// Validate against Google before touching any live state.
-	probe, err := c.checkSession(ctx, header, psid, psidts)
+	probe, err := c.checkSessionWithAuthUser(ctx, header, psid, psidts, resolvedAuthUser)
 	if err != nil {
 		return CookieUpdateResult{}, err
 	}
@@ -163,10 +192,12 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	// header also replaces GEMINI_COOKIES as the base of later refreshes, or
 	// the next one would bring back the old SID/SAPISID next to the new pair.
 	c.mu.Lock()
+	c.authUser = resolvedAuthUser
 	c.configuredCookieHeader = stripBlockedCookies(header)
 	if probe != nil {
 		// The probe's header already carries the cookies Google set while
 		// checking the session; start later refreshes from it.
+		probe.mu.RLock()
 		c.configuredCookieHeader = probe.cookieHeader
 		c.at = probe.at
 		c.pushID = probe.pushID
@@ -175,17 +206,25 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 		c.language = probe.language
 		c.cachedModels = probe.cachedModels
 		c.cookieHeader = probe.cookieHeader
+		probe.mu.RUnlock()
 	} else {
 		c.cookieHeader = mergeCookieHeaders(header,
 			fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
 	}
+	liveHeader := c.cookieHeader
 	c.healthy = true
 	c.mu.Unlock()
 
 	if probe != nil {
-		c.syncCookiePair(probe.cookieHeader)
+		c.syncCookiePair(liveHeader)
 	}
 	c.saveLiveSession()
+	if c.accountPool != nil {
+		if _, _, upsertErr := c.accountPool.upsert(liveHeader, resolvedAuthUser, label, CookieSourceAdminAPI, true); upsertErr != nil && c.log != nil {
+			c.log.Warn("Failed to record updated cookies in account pool", zap.Error(upsertErr))
+		}
+		c.accountPool.saveToDisk(c.log)
+	}
 	// Keep the pushed session rotated even when Init failed and never started
 	// the refresh loop.
 	c.ensureAutoRefresh()
@@ -225,6 +264,13 @@ func (c *Client) CookieStatus() CookieStatus {
 // returns a detached client holding the freshly discovered session state, or
 // nil when the check is provided by a test seam.
 func (c *Client) checkSession(ctx context.Context, header, psid, psidts string) (*Client, error) {
+	c.mu.RLock()
+	authUser := c.authUser
+	c.mu.RUnlock()
+	return c.checkSessionWithAuthUser(ctx, header, psid, psidts, authUser)
+}
+
+func (c *Client) checkSessionWithAuthUser(ctx context.Context, header, psid, psidts, authUser string) (*Client, error) {
 	if c.sessionValidator != nil {
 		if err := c.sessionValidator(ctx, header); err != nil {
 			return nil, classifySessionError(err)
@@ -236,7 +282,7 @@ func (c *Client) checkSession(ctx context.Context, header, psid, psidts string) 
 		httpClient:             req.NewClient().SetTimeout(10 * time.Minute).SetCommonHeaders(DefaultHeaders),
 		cookies:                &CookieStore{Secure1PSID: psid, Secure1PSIDTS: psidts, UpdatedAt: time.Now()},
 		configuredCookieHeader: header,
-		authUser:               c.authUser,
+		authUser:               strings.TrimSpace(authUser),
 		log:                    c.log,
 	}
 	if err := probe.refreshSessionToken(ctx); err != nil {
@@ -297,6 +343,7 @@ var pushedSessionFile = filepath.Join(".cookies", "pushed-session.json")
 // pushed sessions.
 type pushedSession struct {
 	CookieHeader string    `json:"cookie_header"`
+	AuthUser     string    `json:"auth_user,omitempty"`
 	EnvHash      string    `json:"env_hash"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	Source       string    `json:"source,omitempty"`
@@ -333,6 +380,9 @@ func (c *Client) loadPushedSession() (pushedSession, bool) {
 func (c *Client) usePushedSession(pushed pushedSession) {
 	c.mu.Lock()
 	c.configuredCookieHeader = stripBlockedCookies(pushed.CookieHeader)
+	if pushed.AuthUser != "" {
+		c.authUser = pushed.AuthUser
+	}
 	c.mu.Unlock()
 
 	c.cookies.mu.Lock()
